@@ -43,6 +43,9 @@
 
 #include "autotune/Autotune.h"
 #include <array>
+#include <fstream>
+#include <iomanip>
+#include <cmath>
 #include <glog/logging.h>
 
 
@@ -922,6 +925,25 @@ void Optimizer::FullInertialBA(Map *pMap, int its, const bool bFixLocal, const l
 }
 
 
+// pose-only stereo dump (RunConfig.dump_pose_only_stereo): one row per stereo edge of every pose-only BA, at its final pose
+struct StereoDumpRow { unsigned long frame, mp_id; double ts; int outlier, octave; double ul, v, ur, r_ul, r_v, r_ur, x, y, z; };
+static std::vector<StereoDumpRow> gStereoRows;
+
+void Optimizer::SaveStereoDump(const std::string& path)
+{
+    if(gStereoRows.empty())
+        return;
+    std::ofstream f(path);
+    f << "frame,ts_ns,outlier,mp_id,octave,u_l,v,u_r,r_ul,r_v,r_ur,mp_x,mp_y,mp_z\n";
+    f << std::setprecision(10);
+    for(const auto& r : gStereoRows)
+        f << r.frame << ',' << std::llround(r.ts * 1e9) << ',' << r.outlier << ',' << r.mp_id << ',' << r.octave << ','
+          << r.ul << ',' << r.v << ',' << r.ur << ',' << r.r_ul << ',' << r.r_v << ',' << r.r_ur << ','
+          << r.x << ',' << r.y << ',' << r.z << '\n';
+    LOG(INFO) << "[StereoDump] " << gStereoRows.size() << " rows -> " << path;
+}
+
+
 int Optimizer::PoseOptimization(Frame *pFrame)
 {
     g2o::SparseOptimizer optimizer;
@@ -1261,6 +1283,24 @@ int Optimizer::PoseOptimization(Frame *pFrame)
         if(optimizer.edges().size()<10)
             break;
     }    
+
+    if(Optimizer::msRunConfig.dump_pose_only_stereo)
+    {
+        for(size_t i = 0; i < vpEdgesStereo.size(); i++)
+        {
+            g2o::EdgeStereoSE3ProjectXYZOnlyPose* e = vpEdgesStereo[i];
+            const size_t idx = vnIndexEdgeStereo[i];
+            MapPoint* pMP = pFrame->mvpMapPoints[idx];
+            if(!pMP)
+                continue;
+            e->computeError();                                   // at the final pose
+            const Eigen::Vector3d& m = e->measurement();         // (u_l, v, u_r)
+            const Eigen::Vector3d& r = e->error();               // measurement - projection of the (fixed) map point
+            const Eigen::Vector3f X = pMP->GetWorldPos();
+            gStereoRows.push_back({pFrame->mnId, pMP->mnId, pFrame->mTimeStamp, int(pFrame->mvbOutlier[idx]), vnOctaveStereo[i],
+                                   m(0), m(1), m(2), r(0), r(1), r(2), X(0), X(1), X(2)});
+        }
+    }
 
     // Recover optimized pose and return number of inliers
     g2o::VertexSE3Expmap* vSE3_recov = static_cast<g2o::VertexSE3Expmap*>(optimizer.vertex(0));

@@ -325,6 +325,7 @@ void RunLiveOctaveAutotune(
         optimize("pre", config.pre_iterations);
     LOG(INFO) << "[Autotune.cc]after pre stop=" << (pbStopFlag && *pbStopFlag);
 
+    size_t nFarAll = 0, nEdgesAll = 0;
     for(int outer = 0; outer < config.outer_iterations && !(pbStopFlag && *pbStopFlag); ++outer)
     {
         for(int t = 0; t < config.tune_iterations && !(pbStopFlag && *pbStopFlag); ++t)
@@ -332,22 +333,31 @@ void RunLiveOctaveAutotune(
             autotuner.tune();
             LOG(INFO) << "[Autotune.cc] tune outer=" << outer << " t=" << t;
         }
-
-        for(const auto& [label, group] : autotuner.groups())
-        {
-            if(group.information.rows() != 3 || group.information.cols() != 3)
-                continue;
-            const Eigen::Matrix3d farInformation = autotune::InflateDisparity(Eigen::Matrix3d(group.information).inverse()).inverse();
-            for(g2o::OptimizableGraph::Edge* edge : group.edges)
-            {
-                auto* e = dynamic_cast<g2o::BaseEdge<3, Eigen::Vector3d>*>(edge);
-                if(e && e->measurement()(0) - e->measurement()(2) < autotune::kFarDisparityPx)
-                    e->setInformation(farInformation);
-            }
-        }
+        // far-disparity inflation: OFF for now (local BA and final BA)
+        // size_t nFarStereo = 0;
+        // for(const auto& [label, group] : autotuner.groups())
+        // {
+        //     if(group.information.rows() != 3 || group.information.cols() != 3)
+        //         continue;
+        //     const Eigen::Matrix3d farInformation = autotune::InflateDisparity(Eigen::Matrix3d(group.information).inverse()).inverse();
+        //     for(g2o::OptimizableGraph::Edge* edge : group.edges)
+        //     {
+        //         auto* e = dynamic_cast<g2o::BaseEdge<3, Eigen::Vector3d>*>(edge);
+        //         if(e && config.far_disparity_px > 0.0 && e->measurement()(0) - e->measurement()(2) < config.far_disparity_px)
+        //         {
+        //             e->setInformation(farInformation);
+        //             ++nFarStereo;
+        //         }
+        //     }
+        // }
 
         if(!(pbStopFlag && *pbStopFlag))
             optimize("inner", config.inner_iterations);
+
+        
+        // far-disparity log: OFF with the inflation
+        // LOG(INFO) << "[FarDisp] outer=" << outer << " far=" << nFarStereo << " / " << vpEdgesStereo.size()
+        // << " (" << (vpEdgesStereo.empty() ? 0.0 : 100.0 * nFarStereo / vpEdgesStereo.size()) << " %)";
 
         nlohmann::json objective = autotune::Objective(autotuner.groups());
         optimizer.computeActiveErrors();                                  
@@ -481,11 +491,18 @@ void TunePoseOnly(
     const nlohmann::json mono = autotune::TuneType<2>(vpEdgesMono, vnOctaveMono, vLevelSigma2, frameId, stage);
     const nlohmann::json stereo = autotune::TuneType<3>(vpEdgesStereo, vnOctaveStereo, vLevelSigma2, frameId, stage);
 
-    if(!stereo["base"].is_null())
-        for(g2o::EdgeStereoSE3ProjectXYZOnlyPose* e : vpEdgesStereo)
-            if(e->measurement()(0) - e->measurement()(2) < autotune::kFarDisparityPx)
-                e->setInformation(autotune::InflateDisparity(e->information().inverse()).inverse());
-
+    // far-disparity inflation: OFF for now (pose-only BA)
+    // size_t nFar = 0;
+    // if(!stereo["base"].is_null())
+    //     for(g2o::EdgeStereoSE3ProjectXYZOnlyPose* e : vpEdgesStereo)
+    //         if(e->measurement()(0) - e->measurement()(2) < autotune::kFarDisparityPx){
+    //             e->setInformation(autotune::InflateDisparity(e->information().inverse()).inverse());
+    //             nFar++;
+    //         }
+//
+    // LOG(INFO) << "[FarDisp] pose_only frame=" << frameId << " stage=" << stage
+    //     << " far=" << nFar << " / stereo=" << vpEdgesStereo.size();
+    
     autotune::g_poseOnlySteps.push_back({{"ba", autotune::g_poseOnlyBA}, {"frame", frameId}, {"stage", stage},
                                          {"mono", mono}, {"stereo", stereo}});
 }
