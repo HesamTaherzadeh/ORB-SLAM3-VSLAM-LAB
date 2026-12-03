@@ -152,8 +152,8 @@ int main(int argc, char **argv)
         const ORB_SLAM3::RunConfig& v = ORB_SLAM3::Optimizer::msRunConfig;
         ORB_SLAM3::Optimizer::mbLiveBAAutotune = (v.cov_local_ba == ORB_SLAM3::CovMode::Autotune);
         ORB_SLAM3::Optimizer::mbFinalBAAutotune = (v.cov_final_ba == ORB_SLAM3::CovMode::Autotune);
-        if (v.anyAutotune())
-            ORB_SLAM3::Optimizer::msLocalBAConfig = cov_auto_tune::configFromYamlFile(run_config);
+        ORB_SLAM3::Optimizer::msLocalBAConfig = cov_auto_tune::configFromYamlFile(run_config);
+        ORB_SLAM3::Optimizer::msDumpPrefix = exp_folder + "/" + paddingZeros(exp_id);
     } catch (const std::exception& e) {
         LOG(FATAL) << "Failed to load run_config '" << run_config << "': " << e.what();
     }

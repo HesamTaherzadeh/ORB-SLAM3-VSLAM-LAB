@@ -71,6 +71,7 @@ public:
 
     int static PoseOptimization(Frame* pFrame);
     void static SaveStereoDump(const std::string& path);  // the rows of RunConfig.dump_pose_only_stereo
+    static std::string msDumpPrefix;   // <exp_folder>/<exp_id>: the dual-test json is <prefix>_dual_test_lba<N>.json
     int static PoseInertialOptimizationLastKeyFrame(Frame* pFrame, bool bRecInit = false);
     int static PoseInertialOptimizationLastFrame(Frame *pFrame, bool bRecInit = false);
 

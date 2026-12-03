@@ -333,31 +333,34 @@ void RunLiveOctaveAutotune(
             autotuner.tune();
             LOG(INFO) << "[Autotune.cc] tune outer=" << outer << " t=" << t;
         }
-        // far-disparity inflation: OFF for now (local BA and final BA)
-        // size_t nFarStereo = 0;
-        // for(const auto& [label, group] : autotuner.groups())
-        // {
-        //     if(group.information.rows() != 3 || group.information.cols() != 3)
-        //         continue;
-        //     const Eigen::Matrix3d farInformation = autotune::InflateDisparity(Eigen::Matrix3d(group.information).inverse()).inverse();
-        //     for(g2o::OptimizableGraph::Edge* edge : group.edges)
-        //     {
-        //         auto* e = dynamic_cast<g2o::BaseEdge<3, Eigen::Vector3d>*>(edge);
-        //         if(e && config.far_disparity_px > 0.0 && e->measurement()(0) - e->measurement()(2) < config.far_disparity_px)
-        //         {
-        //             e->setInformation(farInformation);
-        //             ++nFarStereo;
-        //         }
-        //     }
-        // }
+        // far-disparity inflation (config.far_disparity_px > 0): stereo edges whose measured disparity is below it get their
+        // disparity variance x 1e6 after every tune (branch debug/dual_test: used by the dual test's far20 arm)
+        size_t nFarStereo = 0;
+        if(config.far_disparity_px > 0.0)
+        {
+            for(const auto& [label, group] : autotuner.groups())
+            {
+                if(group.information.rows() != 3 || group.information.cols() != 3)
+                    continue;
+                const Eigen::Matrix3d farInformation = autotune::InflateDisparity(Eigen::Matrix3d(group.information).inverse()).inverse();
+                for(g2o::OptimizableGraph::Edge* edge : group.edges)
+                {
+                    auto* e = dynamic_cast<g2o::BaseEdge<3, Eigen::Vector3d>*>(edge);
+                    if(e && e->measurement()(0) - e->measurement()(2) < config.far_disparity_px)
+                    {
+                        e->setInformation(farInformation);
+                        ++nFarStereo;
+                    }
+                }
+            }
+        }
 
         if(!(pbStopFlag && *pbStopFlag))
             optimize("inner", config.inner_iterations);
 
         
-        // far-disparity log: OFF with the inflation
-        // LOG(INFO) << "[FarDisp] outer=" << outer << " far=" << nFarStereo << " / " << vpEdgesStereo.size()
-        // << " (" << (vpEdgesStereo.empty() ? 0.0 : 100.0 * nFarStereo / vpEdgesStereo.size()) << " %)";
+        LOG(INFO) << "[FarDisp] outer=" << outer << " far_disparity_px=" << config.far_disparity_px << " inflated=" << nFarStereo
+                  << " / " << vpEdgesStereo.size() << " (" << (vpEdgesStereo.empty() ? 0.0 : 100.0 * nFarStereo / vpEdgesStereo.size()) << " %)";
 
         nlohmann::json objective = autotune::Objective(autotuner.groups());
         optimizer.computeActiveErrors();                                  

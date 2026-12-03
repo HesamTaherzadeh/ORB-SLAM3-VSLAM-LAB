@@ -44,6 +44,11 @@
 #include "autotune/Autotune.h"
 #include <array>
 #include <fstream>
+#include <sstream>
+#include <limits>
+#include <list>
+#include <map>
+#include <nlohmann/json.hpp>
 #include <iomanip>
 #include <cmath>
 #include <glog/logging.h>
@@ -1317,6 +1322,209 @@ int Optimizer::PoseOptimization(Frame *pFrame)
     return nInitialCorrespondences-nBad;
 }
 
+std::string Optimizer::msDumpPrefix = ""; // set inside the binary with exp_folder + "/" + paddingZeros(exp_id);
+namespace
+{
+const int kDualTestEvery = 5;     
+
+// every edge: who observed what, measurement, residual (measurement - projection), the information it is weighted with,
+// the point and its depth in the observing keyframe. type 2 = mono, 3 = stereo (u_l, v, u_r)
+template <class EdgeT>
+void SnapshotEdges(nlohmann::json& out, int type, const std::vector<EdgeT*>& edges, const std::vector<int>& octaves,
+                   const std::vector<KeyFrame*>& kfs, const std::vector<MapPoint*>& mps)
+{
+    for(size_t i = 0; i < edges.size(); ++i) // iterare over the edges
+    {
+        EdgeT* e = edges[i];
+        e->computeError();
+        const auto* vPoint = static_cast<const g2o::VertexSBAPointXYZ*>(e->vertex(0));
+        const auto* vPose = static_cast<const g2o::VertexSE3Expmap*>(e->vertex(1));
+        const Eigen::Vector3d X = vPoint->estimate();
+        nlohmann::json m = nlohmann::json::array(), r = nlohmann::json::array(), info = nlohmann::json::array();
+        for(int a = 0; a < type; ++a)
+        {
+            m.push_back(e->measurement()(a));
+            r.push_back(e->error()(a));
+            nlohmann::json row = nlohmann::json::array();
+            for(int b = 0; b < type; ++b)
+                row.push_back(e->information()(a, b));
+            info.push_back(row);
+        }
+
+        out.push_back({{"type", type}, {"kf_id", kfs[i]->mnId}, {"kf_frame", kfs[i]->mnFrameId},
+                       {"kf_ts_ns", std::llround(kfs[i]->mTimeStamp * 1e9)}, {"kf_fixed", int(vPose->fixed())},
+                       {"mp_id", mps[i]->mnId}, {"mp_bad", int(mps[i]->isBad())}, {"octave", octaves[i]},
+                       {"measurement", m}, {"residual", r}, {"information", info},
+                       {"point", {X(0), X(1), X(2)}}, {"z", vPose->estimate().map(X)(2)/*z in camera coordinates*/}});
+    }
+}
+
+// every keyframe of the local BA: its pose (Tcw) and camera centre as the graph holds it now
+void SnapshotKeyFrames(nlohmann::json& out, const std::list<KeyFrame*>& kfs, g2o::SparseOptimizer& optimizer)
+{
+    for(KeyFrame* pKF : kfs)
+    {
+        const auto* v = static_cast<const g2o::VertexSE3Expmap*>(optimizer.vertex(pKF->mnId));
+        if(!v)
+            continue;
+        const g2o::SE3Quat T = v->estimate();
+        const Eigen::Quaterniond q = T.rotation();
+        const Eigen::Vector3d t = T.translation(), c = T.inverse().translation(); // g2o::SE3Quat returns Tcw, so the camera centre is -R^T t = T^-1(0)
+        out.push_back({{"kf_id", pKF->mnId}, {"kf_frame", pKF->mnFrameId}, {"kf_ts_ns", std::llround(pKF->mTimeStamp * 1e9)},
+                       {"fixed", int(v->fixed())}, {"Tcw_q_xyzw", {q.x(), q.y(), q.z(), q.w()}}, {"Tcw_t", {t(0), t(1), t(2)}},
+                       {"centre", {c(0), c(1), c(2)}}});
+    }
+}
+
+// every vertex estimate of the graph, to put the graph back exactly
+struct GraphState { std::map<int, g2o::SE3Quat> poses; std::map<int, Eigen::Vector3d> points; };
+
+GraphState SaveState(g2o::SparseOptimizer& optimizer)
+{
+    GraphState s;
+    for(const auto& kv : optimizer.vertices()) //  hyper_graph.h, 179 (int to vertex)
+    {
+        if(auto* v = dynamic_cast<g2o::VertexSE3Expmap*>(kv.second))
+            s.poses[kv.first] = v->estimate();
+        else if(auto* p = dynamic_cast<g2o::VertexSBAPointXYZ*>(kv.second))
+            s.points[kv.first] = p->estimate();
+    }
+    return s;
+}
+
+// largest differences between two states: camera centre / translation [m], rotation [rad], point [m]
+struct StateDiff { double translation = 0, rotation = 0, point = 0; size_t poses = 0, points = 0; };
+StateDiff Compare(const GraphState& a, const GraphState& b)
+{
+    StateDiff d;
+    for(const auto& [id, T] : a.poses)
+    {
+        const g2o::SE3Quat& U = b.poses.at(id);
+        d.translation = std::max(d.translation, (T.translation() - U.translation()).norm()); // keeps the largest translation difference
+        d.rotation = std::max(d.rotation, T.rotation().angularDistance(U.rotation()));
+        ++d.poses;
+    }
+    for(const auto& [id, X] : a.points)
+    {
+        d.point = std::max(d.point, (X - b.points.at(id)).norm());
+        ++d.points;
+    }
+    return d;
+}
+
+// what both runs start from, edge by edge: residual, chi2 under the edge's information, robust kernel delta, level
+struct EdgeStart { std::vector<double> residual, chi2, delta, level; double totalChi2 = 0; };
+template <class EdgeT>
+void AddEdgeStart(EdgeStart& s, const std::vector<EdgeT*>& edges)
+{
+    // since both runs start from the same graph we keep them in a plain vector (which is sufficient for the comparison)
+    for(EdgeT* e : edges)
+    {
+        e->computeError();
+        for(int k = 0; k < e->error().size(); ++k)
+            s.residual.push_back(e->error()(k));
+        s.chi2.push_back(e->chi2());
+        s.totalChi2 += e->chi2();
+        s.delta.push_back(e->robustKernel() ? e->robustKernel()->delta() : -1.0);
+        s.level.push_back(e->level());
+    }
+}
+
+double MaxAbsDiff(const std::vector<double>& a, const std::vector<double>& b)
+{
+    if(a.size() != b.size())
+        return std::numeric_limits<double>::infinity();
+    double m = 0;
+    for(size_t i = 0; i < a.size(); ++i)
+        m = std::max(m, std::abs(a[i] - b[i]));
+    return m;
+}
+
+void LoadState(g2o::SparseOptimizer& optimizer, const GraphState& s)
+{
+    for(const auto& [id, T] : s.poses)
+        static_cast<g2o::VertexSE3Expmap*>(optimizer.vertex(id))->setEstimate(T);
+    for(const auto& [id, X] : s.points)
+        static_cast<g2o::VertexSBAPointXYZ*>(optimizer.vertex(id))->setEstimate(X);
+}
+
+// the local BA under test: references to its optimizer, edges (with their octave, keyframe, map point) and keyframes
+struct DualTestGraph
+{
+    g2o::SparseOptimizer& optimizer;
+    const std::vector<ORB_SLAM3::EdgeSE3ProjectXYZ*>& mono;
+    const std::vector<int>& octMono;
+    const std::vector<KeyFrame*>& kfMono;
+    const std::vector<MapPoint*>& mpMono;
+    const std::vector<g2o::EdgeStereoSE3ProjectXYZ*>& stereo;
+    const std::vector<int>& octStereo;
+    const std::vector<KeyFrame*>& kfStereo;
+    const std::vector<MapPoint*>& mpStereo;
+    const std::list<KeyFrame*>& localKFs;
+    const std::list<KeyFrame*>& fixedKFs;
+};
+
+// what every arm starts from: the vertices, ORB's weights of every edge, every edge's residual / chi2 / delta / level
+struct DualTestStart
+{
+    GraphState vertices;
+    std::vector<Eigen::Matrix2d> infoMono;
+    std::vector<Eigen::Matrix3d> infoStereo;
+    EdgeStart edges;
+    size_t nFixed = 0;
+};
+
+size_t CountFixed(g2o::SparseOptimizer& optimizer)
+{
+    size_t n = 0;
+    for(const auto& kv : optimizer.vertices())
+        n += static_cast<g2o::OptimizableGraph::Vertex*>(kv.second)->fixed();
+    return n;
+}
+
+// out["snapshots"][name]: every edge and every keyframe of the local BA as the graph holds them now
+void Snapshot(nlohmann::json& out, const DualTestGraph& g, const std::string& name)
+{
+    nlohmann::json s = {{"edges", nlohmann::json::array()}, {"keyframes", nlohmann::json::array()}};
+    SnapshotEdges(s["edges"], 2, g.mono, g.octMono, g.kfMono, g.mpMono);
+    SnapshotEdges(s["edges"], 3, g.stereo, g.octStereo, g.kfStereo, g.mpStereo);
+    SnapshotKeyFrames(s["keyframes"], g.localKFs, g.optimizer);
+    SnapshotKeyFrames(s["keyframes"], g.fixedKFs, g.optimizer);
+    out["snapshots"][name] = s;
+}
+
+void ResetAndCheck(nlohmann::json& out, const DualTestGraph& g, const DualTestStart& start, const std::string& arm)
+{
+    LoadState(g.optimizer, start.vertices);
+    for(size_t i = 0; i < g.mono.size(); ++i) g.mono[i]->setInformation(start.infoMono[i]);           // ORB's weights
+    for(size_t i = 0; i < g.stereo.size(); ++i) g.stereo[i]->setInformation(start.infoStereo[i]);
+    const StateDiff d = Compare(start.vertices, SaveState(g.optimizer));
+    EdgeStart now;
+    AddEdgeStart(now, g.mono);
+    AddEdgeStart(now, g.stereo);
+    double dInfo = 0;
+    for(size_t i = 0; i < g.mono.size(); ++i)
+        dInfo = std::max(dInfo, (g.mono[i]->information() - start.infoMono[i]).cwiseAbs().maxCoeff());
+    for(size_t i = 0; i < g.stereo.size(); ++i)
+        dInfo = std::max(dInfo, (g.stereo[i]->information() - start.infoStereo[i]).cwiseAbs().maxCoeff());
+    const size_t nFixedNow = CountFixed(g.optimizer);
+    const double dResidual = MaxAbsDiff(start.edges.residual, now.residual), dChi2 = MaxAbsDiff(start.edges.chi2, now.chi2);
+    const double dDelta = MaxAbsDiff(start.edges.delta, now.delta), dLevel = MaxAbsDiff(start.edges.level, now.level);
+    out["identity_checks"][arm] = {
+        {"vertices", {{"poses", d.poses}, {"points", d.points}, {"fixed_start", start.nFixed}, {"fixed_arm_start", nFixedNow}}},
+        {"max_diff_start", {{"translation_m", d.translation}, {"rotation_rad", d.rotation}, {"point_m", d.point},
+                            {"information", dInfo}, {"residual_px", dResidual}, {"chi2", dChi2},
+                            {"robust_delta", dDelta}, {"edge_level", dLevel}}},
+        {"total_chi2_start", {{"saved_start", start.edges.totalChi2}, {"arm", now.totalChi2}}}};
+    LOG(INFO) << "[DualTest] " << arm << ": identical start? vertices " << d.poses << " poses + " << d.points
+              << " points, fixed " << start.nFixed << " / " << nFixedNow << " | max |diff| translation " << d.translation
+              << " m, rotation " << d.rotation << " rad, point " << d.point << " m, information " << dInfo
+              << ", residual " << dResidual << " px, chi2 " << dChi2 << ", robust delta " << dDelta << ", edge level " << dLevel
+              << " | total chi2 " << start.edges.totalChi2 << " / " << now.totalChi2;
+}
+} // namespace
+
+
 void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap, int& num_fixedKF, int& num_OptKF, int& num_MPs, int& num_edges)
 {
     // Local KeyFrames: First Breath Search from Current Keyframe
@@ -1624,7 +1832,87 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool* pbStopFlag, Map* pMap
             return;
 
     LOG_FIRST_N(INFO, 1) << "[Local BA] mode : " << cov_auto_tune::covModeName(Optimizer::msRunConfig.cov_local_ba);
-    if(Optimizer::mbLiveBAAutotune)
+    static int sLocalBACount = 0;                           // local BAs that reached the optimization (0 = the first)
+    const int localBAIndex = sLocalBACount++;
+    if(localBAIndex % kDualTestEvery == 0)
+    {
+        LOG(INFO) << "[DualTest] local BA " << localBAIndex << " kf=" << pKF->mnId << " frame=" << pKF->mnFrameId
+                  << " mono=" << vpEdgesMono.size() << " stereo=" << vpEdgesStereo.size();
+        optimizer.setForceStopFlag(nullptr);            
+        const DualTestGraph g{optimizer, vpEdgesMono, vnOctaveMono, vpEdgeKFMono, vpMapPointEdgeMono,
+                              vpEdgesStereo, vnOctaveStereo, vpEdgeKFStereo, vpMapPointEdgeStereo, lLocalKeyFrames, lFixedCameras};
+
+        DualTestStart start;
+        start.vertices = SaveState(optimizer);
+        for(auto* e : vpEdgesMono) start.infoMono.push_back(e->information());          
+        for(auto* e : vpEdgesStereo) start.infoStereo.push_back(e->information());
+        AddEdgeStart(start.edges, vpEdgesMono);
+        AddEdgeStart(start.edges, vpEdgesStereo);
+        start.nFixed = CountFixed(optimizer);
+
+        cov_auto_tune::AutotunerConfig config = Optimizer::msLocalBAConfig;
+        config.use_wishart_prior = false;                   // autotune without the Wishart prior
+        
+        //create a json objects with initial info and empty containers
+        nlohmann::json out = {{"lba_index", localBAIndex}, {"lba_kf", pKF->mnId}, {"lba_frame", pKF->mnFrameId},
+                              {"lba_ts_ns", std::llround(pKF->mTimeStamp * 1e9)},
+                              {"arms", nlohmann::json::object()},             // per arm: the settings it ran with
+                              {"identity_checks", nlohmann::json::object()},  // per arm: its start against the saved start
+                              {"snapshots", nlohmann::json::object()}};       // per arm: <arm>_before, <arm>_after
+
+        std::vector<g2o::OptimizableGraph::Edge*> vpEdgesMonoGeneric(vpEdgesMono.begin(), vpEdgesMono.end());
+        std::vector<g2o::OptimizableGraph::Edge*> vpEdgesStereoGeneric(vpEdgesStereo.begin(), vpEdgesStereo.end());
+        std::vector<g2o::OptimizableGraph::Edge*> vpEdgesMonoBody(vpEdgesMonoGeneric);
+        vpEdgesMonoBody.insert(vpEdgesMonoBody.end(), vpEdgesBody.begin(), vpEdgesBody.end());
+
+        cov_auto_tune::AutotunerConfig firstAutotune = config;
+        firstAutotune.far_disparity_px = 0.0;                       // no far fix ([FarDisp] logs inflated=0)
+        out["arms"]["autotune"] = {{"weights", "autotune"}, {"far_disparity_px", firstAutotune.far_disparity_px},
+                                   {"use_wishart_prior", firstAutotune.use_wishart_prior}, {"use_identity_prior", firstAutotune.use_identity_prior},
+                                   {"prior_strength", firstAutotune.prior_strength}, {"pre_iterations", firstAutotune.pre_iterations},
+                                   {"outer_iterations", firstAutotune.outer_iterations}, {"tune_iterations", firstAutotune.tune_iterations},
+                                   {"inner_iterations", firstAutotune.inner_iterations}, {"post_iterations", firstAutotune.post_iterations},
+                                   {"stop_criteria_threshold", firstAutotune.stop_criteria_threshold}};
+        Snapshot(out, g, "autotune_before");
+        LOG(INFO) << "[DualTest] autotune: use_wishart_prior=" << firstAutotune.use_wishart_prior << " far_disparity_px=" << firstAutotune.far_disparity_px;
+        solver->setStopCriteriaThreshold(firstAutotune.stop_criteria_threshold);
+        RunLiveOctaveAutotune(optimizer, vpEdgesMonoGeneric, vnOctaveMono, vpEdgesStereoGeneric, vnOctaveStereo, firstAutotune, nullptr);
+        Snapshot(out, g, "autotune_after");
+
+        ResetAndCheck(out, g, start, "autotune_far20");
+        cov_auto_tune::AutotunerConfig far20 = config;
+        far20.far_disparity_px = 20.0;                      // the far fix: disparity variance x 1e6 below 20 px
+        out["arms"]["autotune_far20"] = {{"weights", "autotune"}, {"far_disparity_px", far20.far_disparity_px},
+                                         {"use_wishart_prior", far20.use_wishart_prior}, {"use_identity_prior", far20.use_identity_prior},
+                                         {"prior_strength", far20.prior_strength}, {"pre_iterations", far20.pre_iterations},
+                                         {"outer_iterations", far20.outer_iterations}, {"tune_iterations", far20.tune_iterations},
+                                         {"inner_iterations", far20.inner_iterations}, {"post_iterations", far20.post_iterations},
+                                         {"stop_criteria_threshold", far20.stop_criteria_threshold}};
+        Snapshot(out, g, "autotune_far20_before");
+        LOG(INFO) << "[DualTest] autotune_far20: use_wishart_prior=" << far20.use_wishart_prior << " far_disparity_px=" << far20.far_disparity_px;
+        solver->setStopCriteriaThreshold(far20.stop_criteria_threshold);
+        RunLiveOctaveAutotune(optimizer, vpEdgesMonoGeneric, vnOctaveMono, vpEdgesStereoGeneric, vnOctaveStereo, far20, nullptr);
+        Snapshot(out, g, "autotune_far20_after");
+
+        ResetAndCheck(out, g, start, "vanilla");
+        out["arms"]["vanilla"] = {{"weights", "orb"}, {"num_iterations", Optimizer::msRunConfig.num_iterations},
+                                  {"stop_criteria_threshold", Optimizer::msRunConfig.stop_criteria_threshold}};
+        Snapshot(out, g, "vanilla_before");
+        LOG(INFO) << "[DualTest] vanilla: ORB weights, run last; its result is kept";
+        solver->setStopCriteriaThreshold(Optimizer::msRunConfig.stop_criteria_threshold);
+        RunVanillaWithStats(optimizer, vpEdgesMonoBody, vpEdgesStereoGeneric, Optimizer::msRunConfig.num_iterations,
+                            thHuberMono, thHuberStereo, nullptr);
+        Snapshot(out, g, "vanilla_after");
+        optimizer.setForceStopFlag(pbStopFlag);
+
+        std::ostringstream name;
+        name << Optimizer::msDumpPrefix << "_dual_test_lba" << std::setw(4) << std::setfill('0') << localBAIndex << ".json";
+        const std::string path = name.str();
+        std::ofstream(path) << out.dump();                 // compact: one file per tested local BA
+        LOG(INFO) << "[DualTest] -> " << path;
+    }
+    else if(Optimizer::mbLiveBAAutotune)
+
     {   //edges and vector of their octaves.
         std::vector<g2o::OptimizableGraph::Edge*> vpEdgesMonoGeneric(vpEdgesMono.begin(), vpEdgesMono.end());
         std::vector<g2o::OptimizableGraph::Edge*> vpEdgesStereoGeneric(vpEdgesStereo.begin(), vpEdgesStereo.end());
